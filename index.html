@@ -161,6 +161,14 @@ main {
 .toggle input:focus-visible + .track { outline: 3px solid var(--amber); outline-offset: 2px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
+/* ---------- Beta: workshop lights ---------- */
+body:not([data-beta="on"]) #workshop { display: none; }
+.workshop { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.workshop-head { display: flex; align-items: center; gap: 8px; margin: 4px 2px 0; }
+.workshop-head h2 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+.beta-pill { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; background: var(--amber); color: #1b1407; }
+.beta-help { margin: 8px 0 0; font-size: 14px; color: var(--muted); }
+
 .days { display: flex; gap: 6px; }
 .day {
     flex: 1 1 0; height: 40px; border-radius: 12px; border: 1px solid var(--plate-edge);
@@ -458,6 +466,32 @@ body[data-login="open"] main, body[data-login="open"] #tabbar, body[data-login="
             </div>
         </div>
 
+        <section class="workshop" id="workshop" aria-labelledby="workshopTitle">
+            <div class="workshop-head"><h2 id="workshopTitle">Workshop</h2><span class="beta-pill">Beta</span></div>
+            <div class="switches">
+                <div class="unit" id="unitW1" data-state="unknown">
+                    <div class="unit-name">Main light</div>
+                    <button class="plate" id="plateW1" aria-pressed="false" aria-label="Workshop main light" disabled>
+                        <span class="screw" aria-hidden="true"></span>
+                        <span class="rocker-well" aria-hidden="true"><span class="rocker"><span class="led"></span></span></span>
+                        <span class="screw" aria-hidden="true"></span>
+                    </button>
+                    <h2 class="unit-state" id="stateW1">Checking</h2>
+                    <p class="unit-changed" id="changedW1">&nbsp;</p>
+                </div>
+                <div class="unit" id="unitW2" data-state="unknown">
+                    <div class="unit-name">Resin print area</div>
+                    <button class="plate" id="plateW2" aria-pressed="false" aria-label="Resin print area light" disabled>
+                        <span class="screw" aria-hidden="true"></span>
+                        <span class="rocker-well" aria-hidden="true"><span class="rocker"><span class="led"></span></span></span>
+                        <span class="screw" aria-hidden="true"></span>
+                    </button>
+                    <h2 class="unit-state" id="stateW2">Checking</h2>
+                    <p class="unit-changed" id="changedW2">&nbsp;</p>
+                </div>
+            </div>
+        </section>
+
         <div class="status" aria-live="polite"><div class="msg" id="msg"></div></div>
         <p class="foot-note">Lights follow within a few seconds.</p>
     </section>
@@ -498,6 +532,13 @@ body[data-login="open"] main, body[data-login="open"] #tabbar, body[data-login="
             <div class="avatar" id="avatar" aria-hidden="true"></div>
             <div class="who"><strong id="userName"></strong><span>Signed in</span></div>
             <button type="button" class="ghost" id="signOut">Sign out</button>
+        </div>
+        <div class="card beta-card">
+            <div class="card-head">
+                <h2>Beta features</h2>
+                <label class="toggle"><input type="checkbox" id="betaOn"><span class="track"><span class="thumb"></span></span><span class="sr">Beta features on</span></label>
+            </div>
+            <p class="beta-help">Try new features before they're finished. Adds the Workshop main light and Resin print area switches to the Lights tab on this device.</p>
         </div>
         <details class="angles" id="angles">
         <summary><span>Switch angles</span><small>Advanced</small></summary>
@@ -979,6 +1020,7 @@ function applyTimer(row, events) {
 // ---------- refresh and toggle ----------
 async function refresh(retried) {
     if (!ready) return;
+    refreshWorkshop();
     try {
         const data = await fetchAll();
         setConnection(true);
@@ -1031,6 +1073,73 @@ for (const ch of CH) {
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(ch); }
     });
 }
+
+// ---------- beta: workshop relay lights ----------
+const BETA_KEY = "smartlight.beta";
+const WS = [
+    { id: "workshop_main", key: "W1", name: "Workshop main light" },
+    { id: "resin_area",    key: "W2", name: "Resin print area light" }
+];
+const ws = {};
+for (const w of WS) {
+    ws[w.id] = { ...w, unit: el("unit" + w.key), plate: el("plate" + w.key), state: el("state" + w.key),
+                 changed: el("changed" + w.key), cur: null, at: undefined, busy: false };
+}
+let beta = false;
+try { beta = localStorage.getItem(BETA_KEY) === "1"; } catch (_) {}
+const setRelayRemote = (id, state) => session
+    ? rpc("relay_set", { ...cred(), p_id: id, new_state: state })
+    : rpc("relay_set_net", { p_id: id, new_state: state });
+
+function renderWs(id, state, at) {
+    const w = ws[id];
+    w.cur = state === "ON" || state === "OFF" ? state : null;
+    const word = w.cur === "ON" ? "On" : w.cur === "OFF" ? "Off" : "Checking";
+    w.unit.dataset.state = w.cur || "unknown";
+    w.state.textContent = word;
+    w.plate.setAttribute("aria-pressed", w.cur === "ON" ? "true" : "false");
+    w.plate.setAttribute("aria-label", w.name + ": " + (w.cur === "ON" ? "turn off" : "turn on"));
+    if (at !== undefined) { w.at = at; w.changed.textContent = formatChanged(at); }
+    w.plate.disabled = w.busy || w.cur === null;
+}
+async function refreshWorkshop() {
+    if (!beta) return;
+    try {
+        const rows = await getJson("/rest/v1/relay_lights?select=id,state,updated_at");
+        for (const r of rows) if (ws[r.id] && !ws[r.id].busy) renderWs(r.id, r.state, r.updated_at);
+    } catch (_) { /* main lights show the connection state */ }
+}
+async function toggleWs(id) {
+    if (!session && !trusted) { openLogin(); return; }
+    const w = ws[id];
+    if (w.busy || w.cur === null) return;
+    const previous = w.cur, next = previous === "ON" ? "OFF" : "ON";
+    w.busy = true;
+    clearMessage();
+    if (navigator.vibrate) navigator.vibrate(12);
+    renderWs(id, next);
+    w.changed.textContent = "Sending";
+    try {
+        await setRelayRemote(id, next);
+        renderWs(id, next, new Date().toISOString());
+    } catch (err) {
+        renderWs(id, previous, w.at);
+        handleError(err, true);
+    } finally {
+        w.busy = false; renderWs(id, w.cur); refreshWorkshop();
+    }
+}
+for (const w of WS) ws[w.id].plate.addEventListener("click", () => toggleWs(w.id));
+
+function setBeta(v) {
+    beta = !!v;
+    try { beta ? localStorage.setItem(BETA_KEY, "1") : localStorage.removeItem(BETA_KEY); } catch (_) {}
+    document.body.dataset.beta = beta ? "on" : "off";
+    el("betaOn").checked = beta;
+    if (beta) refreshWorkshop();
+}
+el("betaOn").addEventListener("change", e => setBeta(e.target.checked));
+setBeta(beta);
 
 function startPolling() {
     if (timer) clearInterval(timer);
